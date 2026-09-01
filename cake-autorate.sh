@@ -112,6 +112,7 @@ cleanup_and_killall()
 
 	terminate "${proc_pids['monitor_achieved_rates']:-}"
 
+	declare -F close_irtt_rs_targets_fd >/dev/null && close_irtt_rs_targets_fd
 	terminate "${pinger_pids[*]}"
 
 	((terminate_maintain_log_file_timeout_ms=log_file_buffer_timeout_ms+500))
@@ -530,6 +531,68 @@ monitor_achieved_rates()
 
 # GENERIC PINGER START AND STOP FUNCTIONS
 
+build_irtt_rs_target_record()
+{
+	local pinger
+	local -n target_record_ref=${1}
+
+	target_record_ref=""
+	for ((pinger=0; pinger < no_pingers; pinger++))
+	do
+		[[ -n ${target_record_ref} ]] && target_record_ref+=,
+		target_record_ref+="${reflectors[pinger]}=${reflectors[pinger]}"
+	done
+
+	((${#target_record_ref} <= 65536))
+}
+
+publish_irtt_rs_targets()
+{
+	local target_record
+
+	[[ ${irtt_rs_targets_fd:-} =~ ^[0-9]+$ ]] || return 1
+	if ! build_irtt_rs_target_record target_record
+	then
+		log_msg "ERROR" "Unable to construct irtt-rs target set within the 64 KiB limit."
+		return 1
+	fi
+
+	(
+		trap '' PIPE
+		printf '%s\n' "${target_record}" >&"${irtt_rs_targets_fd}" 2>/dev/null
+	)
+}
+
+close_irtt_rs_targets_fd()
+{
+	if [[ ${irtt_rs_targets_fd:-} =~ ^[0-9]+$ ]]
+	then
+		exec {irtt_rs_targets_fd}>&-
+		unset irtt_rs_targets_fd
+	fi
+}
+
+parse_irtt_rs_response()
+{
+	local -n fields_ref=${1}
+
+	((${#fields_ref[@]} == 6)) || return 1
+	[[ ${fields_ref[2]} == echo_reply || ${fields_ref[2]} == late ]] || return 1
+	[[ -n ${fields_ref[0]} && ${fields_ref[0]} != *[!0-9]* ]] || return 1
+	[[ -n ${fields_ref[1]} ]] || return 1
+	[[ -n ${fields_ref[3]} && ${fields_ref[3]} != *[!0-9]* ]] || return 1
+	[[ -n ${fields_ref[4]} && ${fields_ref[4]} != *[!0-9]* ]] || return 1
+	[[ -n ${fields_ref[5]} && ${fields_ref[5]} != *[!0-9]* ]] || return 1
+
+	((
+		timestamp=10#${fields_ref[0]}/1000,
+		seq=10#${fields_ref[3]},
+		dl_owd_us=10#${fields_ref[4]},
+		ul_owd_us=10#${fields_ref[5]}
+	))
+	reflector=${fields_ref[1]}
+}
+
 start_pinger()
 {
 	local pinger=${1}
@@ -598,6 +661,39 @@ start_pinger()
 			pinger_pids["${pinger}"]=-${pinger_pid}
 			proc_pids["irtt_${pinger}_pinger"]=${pinger_pid}
 			;;
+		irtt-rs)
+			coproc IRTT_RS_PINGER {
+				exec ${ping_prefix_string} irtt-client ${ping_extra_args} \
+					--duration 0 \
+					--targets-stdin \
+					--pacing staggered \
+					--interval "${reflector_ping_interval_ms}ms" \
+					--format csv \
+					--header never \
+					--columns client_receive_wall_ns,target,event,seq,rd_us,sd_us \
+					2>/dev/null >&"${main_fd}"
+			}
+
+			local coproc_read_fd coproc_write_fd pinger_pid
+			coproc_read_fd=${IRTT_RS_PINGER[0]}
+			coproc_write_fd=${IRTT_RS_PINGER[1]}
+			# shellcheck disable=SC2154 # assigned implicitly by the named coprocess
+			pinger_pid=${IRTT_RS_PINGER_PID}
+			exec {irtt_rs_targets_fd}>&"${coproc_write_fd}"
+			exec {coproc_write_fd}>&-
+			exec {coproc_read_fd}>&-
+
+			pinger_pids[0]=${pinger_pid}
+			proc_pids['irtt-rs_pinger']=${pinger_pid}
+			if ! publish_irtt_rs_targets
+			then
+				close_irtt_rs_targets_fd
+				terminate "${pinger_pid}"
+				wait "${pinger_pid}" 2>/dev/null || :
+				unset IRTT_RS_PINGER IRTT_RS_PINGER_PID
+				return 1
+			fi
+			;;
 		tsping)
 			# accommodate present tsping interval/sleep handling to prevent ping flood with only one pinger
 			(( tsping_sleep_time = no_pingers == 1 ? ping_response_interval_ms : 0 ))
@@ -637,8 +733,13 @@ start_pingers()
 	((pingers_active)) && return
 	case ${pinger_method} in
 
-		tsping|fping|fping-ts)
-			start_pinger 0
+		irtt-rs|tsping|fping|fping-ts)
+			if ! start_pinger 0
+			then
+				log_msg "ERROR" "Unable to start ${pinger_method} pinger."
+				kill $$ 2>/dev/null
+				return 1
+			fi
 			;;
 		ping|irtt)
 			for ((pinger=0; pinger < no_pingers; pinger++))
@@ -674,7 +775,7 @@ kill_pinger()
 	log_msg "DEBUG" "Starting: ${FUNCNAME[0]} with PID: ${BASHPID}"
 
 	case ${pinger_method} in
-		tsping|fping|fping-ts)
+		irtt-rs|tsping|fping|fping-ts)
 			pinger=0
 			;;
 
@@ -692,9 +793,15 @@ stop_pingers()
 	((pingers_active)) || return
 	case ${pinger_method} in
 
-		tsping|fping|fping-ts)
+		irtt-rs|tsping|fping|fping-ts)
 			log_msg "DEBUG" "Killing ${pinger_method} instance."
+			[[ ${pinger_method} == irtt-rs ]] && close_irtt_rs_targets_fd
 			kill_pinger 0
+			if [[ ${pinger_method} == irtt-rs ]]
+			then
+				wait "${pinger_pids[0]}" 2>/dev/null || :
+				unset IRTT_RS_PINGER IRTT_RS_PINGER_PID
+			fi
 			;;
 		ping|irtt)
 			for (( pinger=0; pinger < no_pingers; pinger++))
@@ -739,7 +846,7 @@ replace_pinger_reflector()
 	# and the the bad reflector moved to the back of the queue (last element in ${reflectors[]})
 	# and finally the indices for ${reflectors} are updated to reflect the new order
 
-	local pinger=${1} bad_reflector new_reflector
+	local pinger=${1} bad_reflector new_reflector reflector_replaced=0
 
 	log_msg "DEBUG" "Starting: ${FUNCNAME[0]} with PID: ${BASHPID}"
 
@@ -748,7 +855,7 @@ replace_pinger_reflector()
 		bad_reflector=${reflectors[pinger]}
 		new_reflector=${reflectors[no_pingers]}
 		log_msg "DEBUG" "replacing reflector: ${bad_reflector} with ${new_reflector}."
-		((pingers_active)) && kill_pinger "${pinger}"
+		((pingers_active)) && [[ ${pinger_method} != irtt-rs ]] && kill_pinger "${pinger}"
 
 		if ((retain_reflector_stats))
 		then
@@ -777,8 +884,7 @@ replace_pinger_reflector()
 		dl_owd_delta_ewmas_us[pinger]=${retained_dl_owd_delta_ewmas_us[${new_reflector}]:-0}
 		ul_owd_delta_ewmas_us[pinger]=${retained_ul_owd_delta_ewmas_us[${new_reflector}]:-0}
 		last_timestamp_reflectors_us[pinger]=${t_start_us}
-
-		((pingers_active)) && start_pinger "${pinger}"
+		reflector_replaced=1
 	else
 		log_msg "DEBUG" "No additional reflectors specified so just retaining: ${reflectors[pinger]}."
 	fi
@@ -789,6 +895,21 @@ replace_pinger_reflector()
 		reflector_offences[pinger*reflector_misbehaving_detection_window+i]=0
 	done
 	sum_reflector_offences[pinger]=0
+
+	if ((reflector_replaced && pingers_active))
+	then
+		if [[ ${pinger_method} == irtt-rs ]]
+		then
+			if ! publish_irtt_rs_targets
+			then
+				log_msg "DEBUG" "Restarting irtt-rs after target-set publication failed."
+				stop_pingers
+				start_pingers
+			fi
+		else
+			start_pinger "${pinger}"
+		fi
+	fi
 }
 
 # END OF GENERIC PINGER START AND STOP FUNCTIONS
@@ -1147,6 +1268,9 @@ case ${pinger_method} in
 		command -v "stdbuf" &> /dev/null || { log_msg "ERROR" "pinger_method=irtt requires stdbuf (coreutils). Exiting script."; exit 1; }
 		gawk '@load "time"; BEGIN{exit}' < /dev/null &> /dev/null || { log_msg "ERROR" "pinger_method=irtt requires the gawk 'time' extension (gawk-gawkextra). Exiting script."; exit 1; }
 		;;
+	irtt-rs)
+		command -v "irtt-client" &> /dev/null || { log_msg "ERROR" "pinger_method=irtt-rs requires irtt-client from irtt-rs v0.7.0 or newer. Exiting script."; exit 1; }
+		;;
 	*)
 		command -v "${pinger_method}" &> /dev/null || { log_msg "ERROR" "ping binary ${pinger_method} does not exist. Exiting script."; exit 1; }
 		;;
@@ -1154,6 +1278,7 @@ esac
 
 (( no_pingers < 1 )) && { log_msg "ERROR" "number of pingers must be at least 1. Exiting script."; exit 1; }
 (( no_pingers > no_reflectors )) && { log_msg "ERROR" "number of pingers cannot be greater than number of reflectors. Exiting script."; exit 1; }
+[[ ${pinger_method} == irtt-rs ]] && (( no_pingers > 128 )) && { log_msg "ERROR" "pinger_method=irtt-rs supports at most 128 active targets. Exiting script."; exit 1; }
 
 (( min_dl_shaper_rate_kbps < 1 )) && { log_msg "ERROR" "min_dl_shaper_rate_kbps must be at least 1. Exiting script."; exit 1; }
 (( min_ul_shaper_rate_kbps < 1 )) && { log_msg "ERROR" "min_ul_shaper_rate_kbps must be at least 1. Exiting script."; exit 1; }
@@ -1509,6 +1634,9 @@ do
 						timestamp=${command[0]} reflector=${command[1]} seq=${command[2]} dl_owd_us=${command[3]} ul_owd_us=${command[4]} reflector_response=1
 					fi
 					;;
+				irtt-rs)
+					parse_irtt_rs_response command && reflector_response=1
+					;;
 				tsping)
 					if ((${#command[@]} == 10))
 					then
@@ -1576,7 +1704,7 @@ do
 				# parse pinger response according to pinger method
 				case ${pinger_method} in
 
-					irtt)
+					irtt|irtt-rs)
 						((
 							dl_alpha = dl_owd_us >= dl_owd_baselines_us[pinger] ? alpha_baseline_increase : alpha_baseline_decrease,
 							ul_alpha = ul_owd_us >= ul_owd_baselines_us[pinger] ? alpha_baseline_increase : alpha_baseline_decrease,
