@@ -53,6 +53,7 @@ ul_if=wan     # upload interface
 # fping-ts - round robin pinging using ICMP type 13 (OWDs)
 # tsping - round robin pinging using ICMP type 13 (OWDs)
 # irtt - individual pinging (OWDs)
+# irtt-rs - managed round robin pinging (OWDs), requires irtt-rs v0.7.0+
 # ping - (iputils-ping) individual pinging (RTTs)
 pinger_method=fping
 
@@ -151,7 +152,7 @@ log_file_export_compress=1 # compress log file exports using gzip and append .gz
 ### These arguments can also be used for any other purpose - e.g. for setting a
 ### particular QoS mark.
 
-# extra arguments for ping or fping
+# extra arguments for the selected pinger
 # e.g., here is how you can set the correct outgoing interface and
 # the firewall mark for ping:
 # ping_extra_args="-I wwan0 -m $((0x300))"
@@ -168,10 +169,11 @@ ping_extra_args=""
 # WARNING: no error checking - so use at own risk!
 ping_prefix_string=""
 
-# duration in minutes for each irtt session
+# duration in minutes for each upstream irtt session
 # irtt stores all results in-memory during a session
 # longer durations increase memory usage
 # lower values reduce memory but can cause gaps in data during session restarts
+# this setting does not apply to irtt-rs, which runs continuously
 irtt_session_duration_m=10 # (minutes)
 
 # interval in ms for monitoring achieved rx/tx rates

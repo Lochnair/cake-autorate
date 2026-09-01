@@ -388,6 +388,7 @@ to select the pinger method. Choices include:
 | **fping-ts**     | OWD        | Round Robin            | ICMP Type 13 pinging to multiple reflectors with tightly controlled timings. |
 | **tsping**       | OWD        | Round Robin            | ICMP Type 13 pinging to multiple reflectors with tightly controlled timings. |
 | **irtt**         | OWD        | Individual             | Custom UDP packet-based latency testing to a single reflector.               |
+| **irtt-rs**      | OWD        | Round Robin            | Persistent multi-target IRTT probing using irtt-rs v0.7.0 or newer.           |
 | **iputils-ping** | RTT        | Individual             | Advanced pinging with sub-1s frequency and more features than BusyBox ping.  |
 
 Pinger methods with 'delay type' RTT (round trip time) can only determine
@@ -408,6 +409,15 @@ latency increases. A drawback of these pinger methods is the use of irregular
 pinging techniques like ICMP type 13 (only IPV4, not all hosts will respond
 to these, and local/remote clock issues) or irtt's custom UDP packet (requires
 dedicated irtt server). 
+
+The `irtt-rs` pinger method requires `irtt-client` from
+[irtt-rs v0.7.0 or newer](https://github.com/Lochnair/irtt-rs/releases).
+cake-autorate runs one persistent client and updates its complete active target
+set without restarting it when reflectors rotate. Configure shared IRTT HMAC
+authentication through `ping_extra_args`, for example `--hmac my-secret`. The
+`irtt_session_duration_m` setting applies only to the upstream `irtt` pinger
+method. The `reflector_ping_interval_s` setting controls the irtt-rs probing
+interval.
 
 **About fping-ts**: thanks to [@moeller0](https://github.com/moeller0)'s
 request - see here: https://github.com/schweikert/fping/issues/265, 

@@ -10,6 +10,8 @@ more about cake-autorate. This is the history of changes.
 ## [Unreleased]
 
 - Introduce support for running on Debian/Ubuntu
+- Add managed multi-target probing with irtt-rs v0.7.0 or newer, including
+  live reflector replacement.
 
 ## 2026-03-04 - Version 3.5.0
 
